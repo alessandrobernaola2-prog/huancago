@@ -1,0 +1,24 @@
+{
+  "name": "HuancaGo - Carpooling Universitario",
+  "short_name": "HuancaGo",
+  "description": "Plataforma oficial de movilidad y viajes compartidos para estudiantes universitarios en Huancayo.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0F172A",
+  "theme_color": "#00C853",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
