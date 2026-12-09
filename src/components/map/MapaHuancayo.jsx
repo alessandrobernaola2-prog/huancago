@@ -4,21 +4,36 @@ import {
   TileLayer,
   Marker,
   Polyline,
+  Circle,
   Popup,
   useMap,
   useMapEvents,
 } from 'react-leaflet';
 import L from 'leaflet';
-import { Navigation, Check, X, Loader2, Route, Layers } from 'lucide-react';
+import { Navigation, Check, X, Loader2, Route, Layers, Crosshair } from 'lucide-react';
 import {
   obtenerRutaPorCalles,
   geocodificarInverso,
   aproximarLugarInstantaneo,
-  estaDentroDeHuancayo,
 } from '../../services/routingService';
+import {
+  iniciarVigilanciaGps,
+  calcularRumboGrados,
+} from '../../services/gpsTrackingService';
 
 const ARRAY_VACIO = [];
 const cacheIconos = new Map();
+
+// Punto Azul GPS en Tiempo Real del Usuario (acelerado por GPU)
+const iconoMiGpsVivo = L.divIcon({
+  className: 'uber-user-gps-marker',
+  html: `<div style="position:relative; display:flex; align-items:center; justify-content:center; width:34px; height:34px;">
+           <div class="gps-live-halo" style="position:absolute; width:22px; height:22px; background:rgba(37,99,235,0.38); border-radius:9999px;"></div>
+           <div style="position:relative; width:15px; height:15px; background:#2563EB; border:3px solid #FFFFFF; border-radius:9999px; box-shadow:0 2px 8px rgba(37,99,235,0.55);"></div>
+         </div>`,
+  iconSize: [34, 34],
+  iconAnchor: [17, 17],
+});
 
 const iconoOrigenUber = L.divIcon({
   className: 'uber-origin-marker',
@@ -59,8 +74,11 @@ function obtenerIconoParada(numero = 1) {
   return cacheIconos.get(key);
 }
 
-function obtenerIconoAuto(etiqueta = '3 libres', destacado = false) {
-  const key = `auto-${etiqueta}-${destacado ? '1' : '0'}`;
+function obtenerIconoAuto(etiqueta = '3 libres', destacado = false, rumboGrados = 0) {
+  // Redondear rumbo cada 10 grados para reutilizar íconos cacheados con máxima fluidez
+  const rumboBucket = Math.round(((rumboGrados % 360) + 360) % 360 / 10) * 10;
+  const key = `auto-${etiqueta}-${destacado ? '1' : '0'}-${rumboBucket}`;
+
   if (!cacheIconos.has(key)) {
     const colorBorde = destacado ? '#00C853' : '#0F172A';
     cacheIconos.set(
@@ -71,26 +89,106 @@ function obtenerIconoAuto(etiqueta = '3 libres', destacado = false) {
                  <div style="background:${colorBorde}; color:white; font-size:9px; font-weight:800; padding:1.5px 6px; border-radius:999px; white-space:nowrap; margin-bottom:2px; box-shadow:0 2px 4px rgba(0,0,0,0.22); letter-spacing:0.02em;">
                    ${etiqueta}
                  </div>
-                 <div style="width:32px; height:32px; background:#0F172A; border:2.5px solid ${
+                 <div style="width:34px; height:34px; background:#0F172A; border:2.5px solid ${
                    destacado ? '#00C853' : '#FFFFFF'
-                 }; border-radius:10px; display:flex; align-items:center; justify-content:center; box-shadow:0 4px 10px rgba(15,23,42,0.32);">
-                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00C853" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
-                     <path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2" />
-                     <circle cx="7" cy="17" r="2" fill="#FFFFFF" />
-                     <path d="M9 17h6" />
-                     <circle cx="17" cy="17" r="2" fill="#FFFFFF" />
+                 }; border-radius:9999px; display:flex; align-items:center; justify-content:center; box-shadow:0 4px 10px rgba(15,23,42,0.35);">
+                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" style="transform:rotate(${rumboBucket}deg); transition:transform 0.35s ease-out;">
+                     <path d="M12 3L18.5 19.5L12 16L5.5 19.5L12 3Z" fill="#00C853" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/>
                    </svg>
                  </div>
                </div>`,
-        iconSize: [52, 50],
-        iconAnchor: [26, 32],
+        iconSize: [56, 52],
+        iconAnchor: [28, 34],
       })
     );
   }
   return cacheIconos.get(key);
 }
 
-// Encuadra el mapa UNA SOLA VEZ por cada cambio real de coordenadas, sin bloquear el zoom del usuario
+/**
+ * Marcador con interpolación lineal/cúbica a 60 FPS mediante requestAnimationFrame.
+ * Evita saltos bruscos cuando llegan nuevas coordenadas GPS cada 1-3 segundos.
+ */
+function MarcadorFluido60Fps({
+  posicion,
+  icono,
+  duracionMs = 1050,
+  zIndexOffset = 0,
+  children = null,
+}) {
+  const markerRef = useRef(null);
+  const [posMontaje] = useState(() => posicion);
+  const posActualRef = useRef(posicion);
+  const animFrameRef = useRef(null);
+
+  useEffect(() => {
+    if (!posicion || posicion.length < 2 || !markerRef.current) return;
+
+    const [destLat, destLng] = posicion;
+    const [origLat, origLng] = posActualRef.current || posicion;
+
+    const deltaLat = destLat - origLat;
+    const deltaLng = destLng - origLng;
+
+    // Si la diferencia es mínima o excesivamente lejana (> 15 km), actualizar directo
+    if (
+      (Math.abs(deltaLat) < 0.000005 && Math.abs(deltaLng) < 0.000005) ||
+      Math.abs(deltaLat) > 0.15 ||
+      Math.abs(deltaLng) > 0.15
+    ) {
+      posActualRef.current = [destLat, destLng];
+      markerRef.current.setLatLng([destLat, destLng]);
+      return;
+    }
+
+    if (animFrameRef.current) {
+      cancelAnimationFrame(animFrameRef.current);
+    }
+
+    const inicio = performance.now();
+
+    const animarPaso = (ahora) => {
+      const transcurrido = ahora - inicio;
+      const t = Math.min(1, transcurrido / duracionMs);
+      // Curva suave cubic ease-out para frenado natural
+      const ease = 1 - Math.pow(1 - t, 3);
+
+      const latInterp = origLat + deltaLat * ease;
+      const lngInterp = origLng + deltaLng * ease;
+
+      posActualRef.current = [latInterp, lngInterp];
+      if (markerRef.current) {
+        markerRef.current.setLatLng([latInterp, lngInterp]);
+      }
+
+      if (t < 1) {
+        animFrameRef.current = requestAnimationFrame(animarPaso);
+      }
+    };
+
+    animFrameRef.current = requestAnimationFrame(animarPaso);
+
+    return () => {
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+      }
+    };
+  }, [posicion, duracionMs]);
+
+  if (!posMontaje) return null;
+
+  return (
+    <Marker
+      ref={markerRef}
+      position={posMontaje}
+      icon={icono}
+      zIndexOffset={zIndexOffset}
+    >
+      {children}
+    </Marker>
+  );
+}
+
 function ControladorCamara({
   clavePuntos,
   coordenadasRuta,
@@ -99,6 +197,8 @@ function ControladorCamara({
   tieneDestino,
   centroManual,
   modoSeleccionMapa,
+  seguirPosicionViva,
+  camaraBloqueadaEnAuto,
 }) {
   const map = useMap();
   const ultimoEncuadreRef = useRef('');
@@ -121,8 +221,8 @@ function ControladorCamara({
     if (coordenadasRuta && coordenadasRuta.length > 1) {
       const bounds = L.latLngBounds(coordenadasRuta);
       map.fitBounds(bounds, {
-        paddingTopLeft: [40, 70],
-        paddingBottomRight: [40, 60],
+        paddingTopLeft: [40, 75],
+        paddingBottomRight: [40, 65],
         maxZoom: 16,
         animate: true,
         duration: 0.45,
@@ -132,9 +232,21 @@ function ControladorCamara({
     }
   }, [clavePuntos, coordenadasRuta, origenLat, origenLng, tieneDestino, modoSeleccionMapa, map]);
 
+  // Seguimiento suave del vehículo en vivo cuando el usuario mantiene la cámara anclada
+  useEffect(() => {
+    if (
+      !modoSeleccionMapa &&
+      camaraBloqueadaEnAuto &&
+      seguirPosicionViva &&
+      seguirPosicionViva.length === 2
+    ) {
+      map.panTo(seguirPosicionViva, { animate: true, duration: 0.85 });
+    }
+  }, [seguirPosicionViva, camaraBloqueadaEnAuto, modoSeleccionMapa, map]);
+
   useEffect(() => {
     if (centroManual) {
-      map.flyTo(centroManual, 16, { duration: 0.6 });
+      map.flyTo(centroManual.coords, centroManual.zoom || 16, { duration: 0.65 });
     }
   }, [centroManual, map]);
 
@@ -146,8 +258,12 @@ function DetectorInteraccionMapa({
   onCentroCambiado,
   permitirClickMapa,
   onClickMapa,
+  onUsuarioArrastroMapa,
 }) {
   const map = useMapEvents({
+    dragstart: () => {
+      if (onUsuarioArrastroMapa) onUsuarioArrastroMapa();
+    },
     moveend: () => {
       if (activoPinCentral && onCentroCambiado) {
         const c = map.getCenter();
@@ -170,6 +286,11 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
   colorRuta = '#00C853',
   vehiculosCercanos = ARRAY_VACIO,
   posicionAutoVivo = null,
+  rumboAutoVivo = null,
+  etiquetaAutoVivo = 'En ruta',
+  seguirAutoVivo = false,
+  mostrarMiGps = true,
+  onGpsUsuarioDetectado = null,
   modoSeleccionMapa = null,
   onConfirmarPuntoMapa = null,
   onCancelarSeleccionMapa = null,
@@ -182,11 +303,36 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
   const [estiloMapa, setEstiloMapa] = useState('calles');
   const [datosRutaInterna, setDatosRutaInterna] = useState(null);
 
+  // Estado GPS en tiempo real del propio dispositivo
+  const [miGps, setMiGps] = useState(null);
+  const [camaraSiguiendoAuto, setCamaraSiguiendoAuto] = useState(seguirAutoVivo);
+
+  // Calcular rumbo automático del auto en vivo si no viene explícito
+  const prevAutoVivoRef = useRef(null);
+  const [rumboCalculadoInterno, setRumboCalculadoInterno] = useState(0);
+
+  useEffect(() => {
+    if (!posicionAutoVivo || posicionAutoVivo.length < 2) return;
+    if (prevAutoVivoRef.current) {
+      const nuevoRumbo = calcularRumboGrados(
+        prevAutoVivoRef.current[0],
+        prevAutoVivoRef.current[1],
+        posicionAutoVivo[0],
+        posicionAutoVivo[1]
+      );
+      if (nuevoRumbo !== null) {
+        setRumboCalculadoInterno(nuevoRumbo);
+      }
+    }
+    prevAutoVivoRef.current = posicionAutoVivo;
+  }, [posicionAutoVivo]);
+
   const [lugarPinCentral, setLugarPinCentral] = useState(null);
   const [resolviendoCalle, setResolviendoCalle] = useState(false);
 
   const onRutaRef = useRef(onRutaCalculada);
   const onPuntoClickRef = useRef(onPuntoClickMapa);
+  const onGpsDetectadoRef = useRef(onGpsUsuarioDetectado);
   const ultimaClaveCalculadaRef = useRef('');
   const debouncePinTimerRef = useRef(null);
   const abortInversoRef = useRef(null);
@@ -194,9 +340,25 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
   useEffect(() => {
     onRutaRef.current = onRutaCalculada;
     onPuntoClickRef.current = onPuntoClickMapa;
+    onGpsDetectadoRef.current = onGpsUsuarioDetectado;
   });
 
-  // Clave primitiva estable: inmune a nuevas referencias de objetos o arreglos en el padre
+  // Suscripción continua al GPS real del dispositivo
+  useEffect(() => {
+    if (!mostrarMiGps) return;
+
+    const detener = iniciarVigilanciaGps({
+      onPosicion: (lectura) => {
+        setMiGps(lectura);
+        if (onGpsDetectadoRef.current) {
+          onGpsDetectadoRef.current(lectura);
+        }
+      },
+    });
+
+    return () => detener();
+  }, [mostrarMiGps]);
+
   const clavePuntos = useMemo(() => {
     const partes = [];
     if (origen?.lat != null && origen?.lng != null) {
@@ -221,7 +383,6 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
     [clavePuntos]
   );
 
-  // Trazado vial OSRM: se ejecuta EXCLUSIVAMENTE cuando cambian las coordenadas reales (clavePuntos)
   useEffect(() => {
     if (cantidadPuntos < 2) {
       ultimaClaveCalculadaRef.current = '';
@@ -258,7 +419,6 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
       : null;
   const cargandoRuta = cantidadPuntos >= 2 && !datosRuta;
 
-  // Modo "Fijar en el mapa" con debounce y cancelación para no saturar red al arrastrar
   const manejarCambioCentroMapa = useCallback((lat, lng) => {
     setLugarPinCentral(aproximarLugarInstantaneo(lat, lng));
     setResolviendoCalle(true);
@@ -278,10 +438,9 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
         setLugarPinCentral(lugarExacto);
         setResolviendoCalle(false);
       }
-    }, 320);
+    }, 300);
   }, []);
 
-  // Clic directo en el mapa: respuesta INSTANTÁNEA (0 ms) + refinamiento de nombre en segundo plano
   const manejarClickDirectoMapa = useCallback((lat, lng) => {
     if (!onPuntoClickRef.current) return;
     const aproximado = aproximarLugarInstantaneo(lat, lng);
@@ -294,24 +453,41 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
     });
   }, []);
 
-  const obtenerMiUbicacion = useCallback(() => {
+  const centrarEnMiUbicacionReal = useCallback(() => {
+    if (miGps?.lat && miGps?.lng) {
+      setCentroManual({ coords: [miGps.lat, miGps.lng], zoom: 16, ts: Date.now() });
+      if (modoSeleccionMapa) {
+        manejarCambioCentroMapa(miGps.lat, miGps.lng);
+      }
+      return;
+    }
+
     if (!('geolocation' in navigator)) return;
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        const { latitude, longitude } = pos.coords;
-        if (estaDentroDeHuancayo(latitude, longitude)) {
-          setCentroManual([latitude, longitude]);
-          if (modoSeleccionMapa) {
-            manejarCambioCentroMapa(latitude, longitude);
-          }
-        } else {
-          setCentroManual([origen.lat, origen.lng]);
+        const { latitude, longitude, accuracy } = pos.coords;
+        const lectura = {
+          lat: latitude,
+          lng: longitude,
+          precision: Math.round(accuracy || 20),
+          rumbo: 0,
+          velocidadKmh: 0,
+        };
+        setMiGps(lectura);
+        setCentroManual({ coords: [latitude, longitude], zoom: 16, ts: Date.now() });
+        if (modoSeleccionMapa) {
+          manejarCambioCentroMapa(latitude, longitude);
         }
       },
-      () => setCentroManual([origen.lat, origen.lng]),
-      { enableHighAccuracy: false, timeout: 4000, maximumAge: 30000 }
+      () => {
+        setCentroManual({ coords: [origen.lat, origen.lng], zoom: 15, ts: Date.now() });
+      },
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 5000 }
     );
-  }, [modoSeleccionMapa, manejarCambioCentroMapa, origen.lat, origen.lng]);
+  }, [miGps, modoSeleccionMapa, manejarCambioCentroMapa, origen.lat, origen.lng]);
+
+  const rumboFinalAutoVivo =
+    typeof rumboAutoVivo === 'number' ? rumboAutoVivo : rumboCalculadoInterno;
 
   return (
     <div className="relative w-full h-full select-none">
@@ -327,8 +503,8 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
             key="osm-calles"
             url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
             maxZoom={19}
-            updateWhenIdle={true}
-            keepBuffer={2}
+            updateWhenIdle={false}
+            keepBuffer={3}
             attribution="&copy; OpenStreetMap"
           />
         ) : (
@@ -336,7 +512,8 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
             key="esri-satelite"
             url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
             maxZoom={18}
-            updateWhenIdle={true}
+            updateWhenIdle={false}
+            keepBuffer={3}
             attribution="&copy; Esri"
           />
         )}
@@ -349,6 +526,8 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
           tieneDestino={Boolean(destino)}
           centroManual={centroManual}
           modoSeleccionMapa={modoSeleccionMapa}
+          seguirPosicionViva={posicionAutoVivo}
+          camaraBloqueadaEnAuto={seguirAutoVivo && camaraSiguiendoAuto}
         />
 
         <DetectorInteraccionMapa
@@ -356,9 +535,12 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
           onCentroCambiado={manejarCambioCentroMapa}
           permitirClickMapa={permitirClickMapa}
           onClickMapa={manejarClickDirectoMapa}
+          onUsuarioArrastroMapa={() => {
+            if (camaraSiguiendoAuto) setCamaraSiguiendoAuto(false);
+          }}
         />
 
-        {/* Ruta principal por calles en Canvas (60 fps) */}
+        {/* Ruta principal por calles en Canvas */}
         {!modoSeleccionMapa && datosRuta?.coordenadas && (
           <>
             <Polyline
@@ -381,6 +563,40 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
                 lineJoin: 'round',
               }}
             />
+          </>
+        )}
+
+        {/* Punto Azul GPS en Tiempo Real del Dispositivo Actual */}
+        {mostrarMiGps && miGps?.lat && miGps?.lng && (
+          <>
+            {miGps.precision <= 120 && (
+              <Circle
+                center={[miGps.lat, miGps.lng]}
+                radius={Math.max(12, miGps.precision)}
+                pathOptions={{
+                  color: '#3B82F6',
+                  weight: 1,
+                  opacity: 0.35,
+                  fillColor: '#3B82F6',
+                  fillOpacity: 0.1,
+                }}
+              />
+            )}
+            <MarcadorFluido60Fps
+              posicion={[miGps.lat, miGps.lng]}
+              icono={iconoMiGpsVivo}
+              duracionMs={800}
+              zIndexOffset={900}
+            >
+              <Popup>
+                <div className="text-xs font-bold">
+                  Tu ubicación GPS en vivo <br />
+                  <span className="font-normal text-gray-500">
+                    Precisión aprox. ±{miGps.precision} m
+                  </span>
+                </div>
+              </Popup>
+            </MarcadorFluido60Fps>
           </>
         )}
 
@@ -421,23 +637,31 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
           </Marker>
         )}
 
-        {/* Autos compartidos cercanos */}
+        {/* Flota de vehículos compartidos deslizándose suavemente a 60 FPS */}
         {!modoSeleccionMapa &&
           vehiculosCercanos.map((v) =>
             v.auto_lat_actual && v.auto_lng_actual ? (
-              <Marker
+              <MarcadorFluido60Fps
                 key={v.id}
-                position={[Number(v.auto_lat_actual), Number(v.auto_lng_actual)]}
-                icon={obtenerIconoAuto(`${v.asientos_disponibles} libres`, v.destacado)}
+                posicion={[Number(v.auto_lat_actual), Number(v.auto_lng_actual)]}
+                icono={obtenerIconoAuto(
+                  `${v.asientos_disponibles} libres`,
+                  v.destacado,
+                  v.rumbo || 0
+                )}
+                duracionMs={1150}
+                zIndexOffset={v.destacado ? 800 : 500}
               />
             ) : null
           )}
 
-        {/* Auto en vivo durante seguimiento */}
+        {/* Vehículo principal en seguimiento en tiempo real a 60 FPS */}
         {posicionAutoVivo && (
-          <Marker
-            position={posicionAutoVivo}
-            icon={obtenerIconoAuto('En ruta', true)}
+          <MarcadorFluido60Fps
+            posicion={posicionAutoVivo}
+            icono={obtenerIconoAuto(etiquetaAutoVivo, true, rumboFinalAutoVivo)}
+            duracionMs={1100}
+            zIndexOffset={1000}
           />
         )}
       </MapContainer>
@@ -468,6 +692,18 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
             ) : null}
           </div>
         </div>
+      )}
+
+      {/* Botón estilo Uber/Waze para re-anclar la cámara al vehículo cuando el usuario movió el mapa */}
+      {seguirAutoVivo && posicionAutoVivo && !camaraSiguiendoAuto && !modoSeleccionMapa && (
+        <button
+          type="button"
+          onClick={() => setCamaraSiguiendoAuto(true)}
+          className="absolute left-4 bottom-10 z-20 bg-[#0F172A] text-white px-3.5 py-2.5 rounded-full shadow-lg flex items-center gap-2 text-xs font-extrabold active:scale-95 transition-transform"
+        >
+          <Crosshair size={15} className="text-brand-green" />
+          <span>Seguir vehículo</span>
+        </button>
       )}
 
       {/* Modo "Fijar en el mapa" */}
@@ -529,7 +765,7 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
               className="w-full py-3.5 rounded-2xl bg-gray-900 hover:bg-gray-800 text-white font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-2"
             >
               <Check size={16} />
-              Confirmar esta ubicación
+              <span>Confirmar esta ubicación</span>
             </button>
           </div>
         </>
@@ -551,13 +787,18 @@ const MapaHuancayo = React.memo(function MapaHuancayo({
 
       <button
         type="button"
-        onClick={obtenerMiUbicacion}
+        onClick={centrarEnMiUbicacionReal}
         className={`absolute right-4 ${
           modoSeleccionMapa ? 'bottom-40' : 'bottom-10'
-        } z-20 w-11 h-11 rounded-full bg-white shadow-lg border border-gray-100 flex items-center justify-center text-gray-800 hover:bg-gray-50 active:scale-95 transition-all`}
-        title="Centrar en mi ubicación GPS"
+        } z-20 w-11 h-11 rounded-full bg-white shadow-lg border border-gray-100 flex items-center justify-center ${
+          miGps ? 'text-blue-600' : 'text-gray-800'
+        } hover:bg-gray-50 active:scale-95 transition-all`}
+        title="Centrar en mi ubicación GPS en vivo"
       >
-        <Navigation size={19} className="fill-gray-900" />
+        <Navigation
+          size={19}
+          className={miGps ? 'fill-blue-600 text-blue-600' : 'fill-gray-900'}
+        />
       </button>
     </div>
   );

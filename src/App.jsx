@@ -18,6 +18,7 @@ const ResultadoPagoMP = lazy(() => import('./pages/passenger/ResultadoPagoMP'));
 const HomeConductor = lazy(() => import('./pages/driver/HomeConductor'));
 const PublicarRuta = lazy(() => import('./pages/driver/PublicarRuta'));
 const RutasConductor = lazy(() => import('./pages/driver/RutasConductor'));
+const EnRutaConductor = lazy(() => import('./pages/driver/EnRutaConductor'));
 const MiVehiculo = lazy(() => import('./pages/driver/MiVehiculo'));
 const PerfilConductor = lazy(() => import('./pages/driver/PerfilConductor'));
 const Verificacion = lazy(() => import('./pages/driver/Verificacion'));
@@ -139,6 +140,14 @@ export default function App() {
               element={
                 <RutaProtegida rolRequerido="conductor">
                   <RutasConductor />
+                </RutaProtegida>
+              }
+            />
+            <Route
+              path="/conductor/en-ruta/:viajeId"
+              element={
+                <RutaProtegida rolRequerido="conductor">
+                  <EnRutaConductor />
                 </RutaProtegida>
               }
             />

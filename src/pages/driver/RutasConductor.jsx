@@ -9,6 +9,7 @@ import {
   MapPin,
   Lock,
   RefreshCw,
+  Navigation,
 } from 'lucide-react';
 import BottomNav from '../../components/layout/BottomNav';
 import SidebarDrawer from '../../components/layout/SidebarDrawer';
@@ -234,23 +235,33 @@ export default function RutasConductor() {
                   </div>
 
                   {(v.estado === 'activo' || v.estado === 'en_curso') && (
-                    <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div className="space-y-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => cambiarEstadoViaje(v.id, 'completado')}
-                        className="py-2.5 rounded-xl bg-[#0F172A] text-white font-extrabold text-xs flex items-center justify-center gap-1.5"
+                        onClick={() => navigate(`/conductor/en-ruta/${v.id}`)}
+                        className="w-full py-3 rounded-xl bg-brand-green hover:bg-brand-dark text-white font-extrabold text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm"
                       >
-                        <CheckCircle2 size={14} className="text-brand-green" />
-                        <span>Finalizar</span>
+                        <Navigation size={14} />
+                        <span>Abrir Mapa y Transmitir GPS en Vivo</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => cambiarEstadoViaje(v.id, 'cancelado')}
-                        className="py-2.5 rounded-xl bg-red-50 text-red-600 font-bold text-xs flex items-center justify-center gap-1.5"
-                      >
-                        <XCircle size={14} />
-                        <span>Cancelar</span>
-                      </button>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => cambiarEstadoViaje(v.id, 'completado')}
+                          className="py-2.5 rounded-xl bg-[#0F172A] text-white font-extrabold text-xs flex items-center justify-center gap-1.5"
+                        >
+                          <CheckCircle2 size={14} className="text-brand-green" />
+                          <span>Finalizar</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => cambiarEstadoViaje(v.id, 'cancelado')}
+                          className="py-2.5 rounded-xl bg-red-50 text-red-600 font-bold text-xs flex items-center justify-center gap-1.5"
+                        >
+                          <XCircle size={14} />
+                          <span>Cancelar</span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

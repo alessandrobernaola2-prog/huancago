@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Menu,
   ArrowLeft,
@@ -28,6 +28,7 @@ import {
   evaluarCompatibilidadRuta,
 } from '../../utils/haversine';
 import { supabase, conTimeout } from '../../services/supabaseClient';
+import { estaDentroDeHuancayo, geocodificarInverso } from '../../services/routingService';
 import { useAuth } from '../../context/authStore';
 
 export default function HomePasajero() {
@@ -37,6 +38,8 @@ export default function HomePasajero() {
 
   const [origen, setOrigen] = useState(LUGARES_HUANCAYO[13]);
   const [destino, setDestino] = useState(null);
+  const origenInicializadoGpsRef = useRef(false);
+  const funcionPagoCalienteRef = useRef(false);
 
   const [modalBusqueda, setModalBusqueda] = useState(null);
   const [modoPinMapa, setModoPinMapa] = useState(null);
@@ -111,11 +114,55 @@ export default function HomePasajero() {
       })
       .subscribe();
 
+    // Recibir coordenadas GPS de la flota en tiempo real (< 50 ms vía Broadcast)
+    const canalFlota = supabase
+      .channel('flota-huancayo-vivo')
+      .on('broadcast', { event: 'gps-auto' }, ({ payload }) => {
+        if (!montado || !payload?.viaje_id) return;
+        setViajesActivosDB((prev) =>
+          prev.map((v) =>
+            v.id === payload.viaje_id
+              ? {
+                  ...v,
+                  auto_lat_actual: payload.lat,
+                  auto_lng_actual: payload.lng,
+                  rumbo: payload.rumbo || 0,
+                }
+              : v
+          )
+        );
+      })
+      .subscribe();
+
     return () => {
       montado = false;
       supabase.removeChannel(canal);
+      supabase.removeChannel(canalFlota);
     };
   }, [obtenerListaViajes]);
+
+  // Precalentar la Edge Function crear-preferencia-mp apenas carga el mapa para eliminar cold-start
+  useEffect(() => {
+    if (funcionPagoCalienteRef.current) return;
+    funcionPagoCalienteRef.current = true;
+    supabase.functions
+      .invoke('crear-preferencia-mp', { body: { action: 'warmup' } })
+      .catch(() => {});
+  }, []);
+
+  const manejarGpsUsuarioDetectado = useCallback((lectura) => {
+    if (origenInicializadoGpsRef.current) return;
+    if (lectura?.lat && lectura?.lng && estaDentroDeHuancayo(lectura.lat, lectura.lng)) {
+      origenInicializadoGpsRef.current = true;
+      geocodificarInverso(lectura.lat, lectura.lng)
+        .then((lugarExacto) => {
+          if (lugarExacto?.nombre) {
+            setOrigen(lugarExacto);
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
 
   const manejarRutaCalculada = useCallback((datos) => {
     setInfoRutaVial(datos);
@@ -205,6 +252,8 @@ export default function HomePasajero() {
       const { data, error } = await supabase.functions.invoke('crear-preferencia-mp', {
         body: {
           viaje_id: viajeElegido.id,
+          conductor_id: viajeElegido.conductor_id,
+          destino_nombre: viajeElegido.destino_nombre,
           pasajero_id: authUser.id,
           tarifa_haversine: tarifaUnitariaFinal,
           distancia_km: cotizacion.distanciaKm,
@@ -245,7 +294,10 @@ export default function HomePasajero() {
 
   const confirmarPinMapa = useCallback(
     (lugarConfirmado) => {
-      if (modoPinMapa === 'origen') setOrigen(lugarConfirmado);
+      if (modoPinMapa === 'origen') {
+        origenInicializadoGpsRef.current = true;
+        setOrigen(lugarConfirmado);
+      }
       if (modoPinMapa === 'destino') setDestino(lugarConfirmado);
       setModoPinMapa(null);
     },
@@ -299,6 +351,8 @@ export default function HomePasajero() {
           destino={destino}
           colorRuta="#00C853"
           vehiculosCercanos={autosEnMapa}
+          mostrarMiGps={true}
+          onGpsUsuarioDetectado={manejarGpsUsuarioDetectado}
           modoSeleccionMapa={modoPinMapa}
           onConfirmarPuntoMapa={confirmarPinMapa}
           onCancelarSeleccionMapa={cancelarPinMapa}
@@ -621,7 +675,10 @@ export default function HomePasajero() {
         valorActual={modalBusqueda === 'origen' ? origen : destino}
         onClose={() => setModalBusqueda(null)}
         onSelectLugar={(lugar) => {
-          if (modalBusqueda === 'origen') setOrigen(lugar);
+          if (modalBusqueda === 'origen') {
+            origenInicializadoGpsRef.current = true;
+            setOrigen(lugar);
+          }
           if (modalBusqueda === 'destino') setDestino(lugar);
           setModalBusqueda(null);
         }}

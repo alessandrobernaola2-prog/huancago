@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -10,10 +10,12 @@ import {
   CheckCircle2,
   Car,
   Loader2,
+  Radio,
 } from 'lucide-react';
 import MapaHuancayo from '../../components/map/MapaHuancayo';
 import LogoHuancaGo from '../../components/ui/LogoHuancaGo';
 import { supabase } from '../../services/supabaseClient';
+import { calcularDistanciaHaversineKm } from '../../utils/haversine';
 import { useAuth } from '../../context/authStore';
 
 export default function DetalleViaje() {
@@ -27,6 +29,11 @@ export default function DetalleViaje() {
   const [viaje, setViaje] = useState(null);
   const [conductorPerfil, setConductorPerfil] = useState(null);
   const [cargando, setCargando] = useState(true);
+
+  // Telemetría GPS de baja latencia recibida por WebSocket Broadcast
+  const [telemetriaViva, setTelemetriaViva] = useState(null);
+  const [miGpsPasajero, setMiGpsPasajero] = useState(null);
+
   const [viajeConcluidoUI, setViajeConcluidoUI] = useState(false);
   const [estrellas, setEstrellas] = useState(5);
 
@@ -35,7 +42,6 @@ export default function DetalleViaje() {
 
     const cargarReservaActiva = async () => {
       if (!authUser?.id) return;
-      setCargando(true);
       try {
         let query = supabase
           .from('reservas')
@@ -80,12 +86,27 @@ export default function DetalleViaje() {
     };
   }, [authUser, reservaIdParam]);
 
-  // Suscripción en tiempo real a la posición GPS del auto en public.viajes
+  // Suscripción Dual: Broadcast WebSocket (< 50 ms) + Cambios en PostgreSQL
   useEffect(() => {
     if (!viaje?.id) return;
 
-    const canal = supabase
-      .channel(`seguimiento-viaje-${viaje.id}`)
+    const canalBroadcast = supabase
+      .channel(`tracking-viaje-${viaje.id}`)
+      .on('broadcast', { event: 'gps-conductor' }, ({ payload }) => {
+        if (payload?.lat && payload?.lng) {
+          setTelemetriaViva({
+            lat: Number(payload.lat),
+            lng: Number(payload.lng),
+            rumbo: Number(payload.rumbo || 0),
+            velocidadKmh: Number(payload.velocidadKmh || 0),
+            ts: payload.ts || Date.now(),
+          });
+        }
+      })
+      .subscribe();
+
+    const canalBD = supabase
+      .channel(`seguimiento-db-${viaje.id}`)
       .on(
         'postgres_changes',
         {
@@ -103,9 +124,53 @@ export default function DetalleViaje() {
       .subscribe();
 
     return () => {
-      supabase.removeChannel(canal);
+      supabase.removeChannel(canalBroadcast);
+      supabase.removeChannel(canalBD);
     };
   }, [viaje?.id]);
+
+  const posicionAuto = useMemo(() => {
+    if (telemetriaViva?.lat && telemetriaViva?.lng) {
+      return [telemetriaViva.lat, telemetriaViva.lng];
+    }
+    if (viaje?.auto_lat_actual && viaje?.auto_lng_actual) {
+      return [Number(viaje.auto_lat_actual), Number(viaje.auto_lng_actual)];
+    }
+    if (viaje?.origen_lat && viaje?.origen_lng) {
+      return [Number(viaje.origen_lat), Number(viaje.origen_lng)];
+    }
+    return null;
+  }, [telemetriaViva, viaje]);
+
+  const metricasProximidad = useMemo(() => {
+    if (!posicionAuto || !viaje) return null;
+
+    const refPasajeroLat = miGpsPasajero?.lat ?? Number(viaje.origen_lat);
+    const refPasajeroLng = miGpsPasajero?.lng ?? Number(viaje.origen_lng);
+
+    const distAPasajeroKm = calcularDistanciaHaversineKm(
+      posicionAuto[0],
+      posicionAuto[1],
+      refPasajeroLat,
+      refPasajeroLng
+    );
+
+    const distADestinoKm = calcularDistanciaHaversineKm(
+      posicionAuto[0],
+      posicionAuto[1],
+      Number(viaje.destino_lat),
+      Number(viaje.destino_lng)
+    );
+
+    const metrosConductor = Math.round(distAPasajeroKm * 1000);
+    const etaDestinoMin = Math.max(1, Math.round(distADestinoKm * 1.28 * 2.8));
+
+    return {
+      metrosConductor,
+      distADestinoKm: Number((distADestinoKm * 1.25).toFixed(1)),
+      etaDestinoMin,
+    };
+  }, [posicionAuto, miGpsPasajero, viaje]);
 
   const guardarCalificacion = async () => {
     if (conductorPerfil && viaje?.conductor_id) {
@@ -124,7 +189,7 @@ export default function DetalleViaje() {
       <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center p-6 max-w-md mx-auto gap-3">
         <Loader2 size={28} className="text-brand-green animate-spin" />
         <span className="text-xs font-bold text-gray-500 uppercase tracking-wider">
-          Cargando datos del viaje...
+          Sincronizando ubicación del vehículo...
         </span>
       </div>
     );
@@ -155,62 +220,91 @@ export default function DetalleViaje() {
   }
 
   const puntoOrigen = {
-    nombre: viaje.origen_nombre,
+    nombre: reserva.punto_recogida || viaje.origen_nombre,
     lat: Number(viaje.origen_lat),
     lng: Number(viaje.origen_lng),
   };
   const puntoDestino = {
-    nombre: viaje.destino_nombre,
+    nombre: reserva.punto_bajada || viaje.destino_nombre,
     lat: Number(viaje.destino_lat),
     lng: Number(viaje.destino_lng),
   };
-  const posicionAuto =
-    viaje.auto_lat_actual && viaje.auto_lng_actual
-      ? [Number(viaje.auto_lat_actual), Number(viaje.auto_lng_actual)]
-      : [puntoOrigen.lat, puntoOrigen.lng];
 
   const nombreConductor = conductorPerfil?.nombres
     ? `${conductorPerfil.nombres} ${conductorPerfil.apellidos || ''}`.trim()
     : viaje.conductor_nombre || 'Conductor Verificado';
   const telefonoConductor = conductorPerfil?.telefono || '';
+  const tieneSenalViva = Boolean(telemetriaViva);
 
   return (
     <div className="relative h-screen w-full max-w-md mx-auto overflow-hidden flex flex-col bg-[#F8FAFC]">
-      <div className="absolute top-5 left-4 z-30">
+      {/* Barra flotante superior con estado de señal GPS del conductor */}
+      <div className="absolute top-5 left-4 right-4 z-30 flex items-center justify-between pointer-events-none">
         <button
           type="button"
           onClick={() => navigate('/pasajero/inicio')}
-          className="w-11 h-11 rounded-2xl bg-white shadow-md border border-gray-100 flex items-center justify-center text-gray-800"
+          className="pointer-events-auto w-11 h-11 rounded-2xl bg-white shadow-md border border-gray-100 flex items-center justify-center text-gray-800"
         >
           <ArrowLeft size={20} />
         </button>
+
+        <div className="pointer-events-auto bg-[#0F172A]/95 backdrop-blur-sm text-white px-3.5 py-2 rounded-2xl shadow-lg flex items-center gap-2">
+          <Radio
+            size={14}
+            className={tieneSenalViva ? 'text-brand-green animate-pulse' : 'text-sky-400'}
+          />
+          <span className="text-[11px] font-extrabold">
+            {tieneSenalViva
+              ? `En vivo • ${telemetriaViva.velocidadKmh} km/h`
+              : 'Seguimiento GPS activo'}
+          </span>
+        </div>
       </div>
 
+      {/* Mapa con interpolación fluida a 60 FPS tanto del vehículo como del punto GPS del pasajero */}
       <div className="flex-1 w-full">
         <MapaHuancayo
           origen={puntoOrigen}
           destino={puntoDestino}
           colorRuta="#00C853"
           posicionAutoVivo={posicionAuto}
+          rumboAutoVivo={telemetriaViva?.rumbo ?? null}
+          etiquetaAutoVivo={
+            metricasProximidad
+              ? `~${metricasProximidad.etaDestinoMin} min`
+              : 'En camino'
+          }
+          seguirAutoVivo={true}
+          mostrarMiGps={true}
+          onGpsUsuarioDetectado={setMiGpsPasajero}
+          mostrarResumenSuperior={false}
         />
       </div>
 
-      <div className="bg-white rounded-t-[32px] shadow-2xl p-5 z-20 -mt-6 border-t border-gray-100 space-y-4 max-h-[60vh] overflow-y-auto">
+      <div className="bg-white rounded-t-[32px] shadow-2xl p-5 z-20 -mt-6 border-t border-gray-100 space-y-4 max-h-[58vh] overflow-y-auto">
         <div className="w-10 h-1 bg-gray-200 rounded-full mx-auto" />
 
         {!viajeConcluidoUI && viaje.estado !== 'completado' ? (
           <>
-            <div className="flex items-center justify-between">
-              <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
                 <span className="text-[10px] font-extrabold uppercase tracking-wider text-brand-green bg-brand-light px-2.5 py-1 rounded-full">
-                  Reserva Confirmada
+                  {metricasProximidad && metricasProximidad.metrosConductor <= 600
+                    ? `Vehículo a ${metricasProximidad.metrosConductor} m`
+                    : 'En ruta hacia destino'}
                 </span>
-                <h2 className="text-lg font-extrabold text-gray-900 mt-1.5">
+                <h2 className="text-lg font-extrabold text-gray-900 mt-1.5 truncate">
                   Hacia {viaje.destino_nombre}
                 </h2>
+                {metricasProximidad && (
+                  <p className="text-xs text-gray-500 font-semibold">
+                    Restan {metricasProximidad.distADestinoKm} km • Llegada aprox. en{' '}
+                    {metricasProximidad.etaDestinoMin} min
+                  </p>
+                )}
               </div>
 
-              <div className="bg-[#0F172A] text-white px-3.5 py-2 rounded-2xl text-center">
+              <div className="bg-[#0F172A] text-white px-3.5 py-2 rounded-2xl text-center shrink-0">
                 <span className="block text-[9px] font-bold uppercase text-gray-400">
                   PIN ABORDAJE
                 </span>

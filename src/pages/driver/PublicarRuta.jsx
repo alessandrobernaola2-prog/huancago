@@ -80,7 +80,7 @@ export default function PublicarRuta() {
   const precioAsiento = precioManual !== null ? precioManual : sugerencia.tarifaUnitaria;
 
   const ajustarPrecio = (delta) => {
-    setPrecioManual(Math.max(1.5, Number((precioAsiento + delta).toFixed(2))));
+    setPrecioManual(Math.max(1.0, Number((precioAsiento + delta).toFixed(2))));
   };
 
   const gananciaBruta = Number((precioAsiento * asientos).toFixed(2));
@@ -124,30 +124,46 @@ export default function PublicarRuta() {
         estado: 'activo',
       };
 
-      const { error } = await supabase.from('viajes').insert([payloadCompleto]);
+      let idViajeCreado = null;
+      const { data: insertado, error } = await supabase
+        .from('viajes')
+        .insert([payloadCompleto])
+        .select('id')
+        .maybeSingle();
 
       if (error) {
         // Fallback compatible si aún no se agregaron columnas opcionales
-        const { error: errMin } = await supabase.from('viajes').insert([
-          {
-            conductor_id: authUser.id,
-            origen_nombre: origen.nombre,
-            origen_lat: origen.lat,
-            origen_lng: origen.lng,
-            destino_nombre: destino.nombre,
-            destino_lat: destino.lat,
-            destino_lng: destino.lng,
-            auto_lat_actual: origen.lat,
-            auto_lng_actual: origen.lng,
-            asientos_disponibles: asientos,
-            precio_sugerido: precioAsiento,
-            estado: 'activo',
-          },
-        ]);
+        const { data: insMin, error: errMin } = await supabase
+          .from('viajes')
+          .insert([
+            {
+              conductor_id: authUser.id,
+              origen_nombre: origen.nombre,
+              origen_lat: origen.lat,
+              origen_lng: origen.lng,
+              destino_nombre: destino.nombre,
+              destino_lat: destino.lat,
+              destino_lng: destino.lng,
+              auto_lat_actual: origen.lat,
+              auto_lng_actual: origen.lng,
+              asientos_disponibles: asientos,
+              precio_sugerido: precioAsiento,
+              estado: 'activo',
+            },
+          ])
+          .select('id')
+          .maybeSingle();
         if (errMin) throw errMin;
+        idViajeCreado = insMin?.id || null;
+      } else {
+        idViajeCreado = insertado?.id || null;
       }
 
-      navigate('/conductor/rutas', { replace: true });
+      if (idViajeCreado) {
+        navigate(`/conductor/en-ruta/${idViajeCreado}`, { replace: true });
+      } else {
+        navigate('/conductor/rutas', { replace: true });
+      }
     } catch (err) {
       setErrorPublicar(err.message);
     } finally {

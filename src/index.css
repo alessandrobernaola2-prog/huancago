@@ -10,10 +10,30 @@ body {
   user-select: none;
 }
 
-/* Ajuste para que los controles del mapa no tapen los botones superiores */
 .leaflet-control-attribution {
   font-size: 9px !important;
   opacity: 0.55;
+}
+
+/* Pulso acelerado por GPU (transform + opacity) para el punto azul de GPS en tiempo real */
+@keyframes gpsPulseHalo {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.gps-live-halo {
+  animation: gpsPulseHalo 2.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
 }
 
 /* Ocultar barras de scroll horizontales en chips móviles */
